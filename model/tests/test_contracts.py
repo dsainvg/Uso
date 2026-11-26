@@ -46,6 +46,11 @@ class Contracts(unittest.TestCase):
         }
         self.assertEqual(restore(spec, normalize(spec, "07:00")), "07:00:00")
 
+    def test_context_limit_rejects_overlength_document(self):
+        row = {"document": "x" * 64, "schema": {"type": "number"}, "target": 1}
+        with self.assertRaisesRegex(ValueError, "context"):
+            compile_row(Characters(), row, 32)
+
     def test_prototype_covers_every_head(self):
         families = set()
         for row in synthetic(25, "train", 17):
