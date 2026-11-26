@@ -1,0 +1,9 @@
+# USO corpus manifest (tab-separated). Counts are plan targets across sources, not upstream dataset sizes.
+# Preserve official splits. Record upstream revision, source ID, split and terms with each derived record.
+slice	resource	source	transform	split policy
+finance	FinQA	https://github.com/czyssrs/FinQA	Use report text, tables and question as input. Translate supported annotated programs into arithmetic and verify against the answer.	Official train/dev/test; group by report.
+temporal	NYC TLC Yellow Taxi	https://www.nyc.gov/site/tlc/about/tlc-trip-record-data.page	Use pickup/dropoff timestamps for date, time, datetime and elapsed duration. Hide dropoff for arrival estimates.	Hold out later months; fit bounds on past records.
+decisions	CLINC150	https://github.com/clinc/oos-eval	Use utterances and declared intents for enum. Use out-of-scope examples for the null gate. Preserve option order with soft targets.	Official train/val/test including oos partitions.
+estimation	M4	https://github.com/Mcompetitions/M4-methods	Use observed prefixes and rolling origins for forecast targets. Keep observed future points out of teacher inputs.	Use competition train series for windows; reserve official test horizons.
+composites	Derived TLC trip groups	https://www.nyc.gov/site/tlc/about/tlc-trip-record-data.page	Group records into documents with ordered fares, timestamps and computed totals. Omit requested fields in one quarter of training queries.	Partition original records before grouping.
+temporal	Synthetic calendar and invoice examples	local:uso.corpus	Generate explicit reference dates, relative terms and nested invoice items with deterministic answers.	Disjoint document seeds per partition.
