@@ -109,7 +109,13 @@ def pack(tokenizer, source, dest, limit, base, revision, shard_size=256):
             raise ValueError("Empty source corpus")
         (folder / "manifest.json").write_text(
             json.dumps(
-                {"base": base, "revision": revision, "count": count, "limit": limit}
+                {
+                    "slot_protocol": 2,
+                    "base": base,
+                    "revision": revision,
+                    "count": count,
+                    "limit": limit,
+                }
             )
         )
 
@@ -136,7 +142,7 @@ def examples(source, model, config, noise, rng):
                 start, n = record["start"], record["length"]
                 if n > config["context"]:
                     raise ValueError("Packed document exceeds training context")
-                if noise:
+                if noise or manifest.get("slot_protocol") != 2:
                     trace = compile_row(
                         model.tokenizer, row, config["context"], noise, rng
                     )

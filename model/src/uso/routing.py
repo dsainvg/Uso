@@ -3,12 +3,21 @@
 import json
 import math
 from dataclasses import dataclass
-from functools import lru_cache
+from functools import cached_property, lru_cache
 
 import regex
 
 from .grammar import allowed
-from .values import MATH, TEMP, normalize, restore, scalar, validate
+from .values import (
+    MATH,
+    TEMP,
+    normalize,
+    reference_offset,
+    reference_value,
+    restore,
+    scalar,
+    validate,
+)
 
 
 def compact(value):
@@ -45,17 +54,31 @@ class Router:
         self.encode = lru_cache(maxsize=1024)(
             lambda s: tuple(tokenizer.encode(s, add_special_tokens=False))
         )
-        ids = set(self.encode(document))
-        for ch in set(document):
-            ids.update(self.encode(ch))
+        self.document = document
         self.eos = tokenizer.eos_token_id
-        self.active = sorted(ids.difference(tokenizer.all_special_ids)) + [self.eos]
+        self.special = set(tokenizer.all_special_ids)
         self.metadata = {}
         self.feed(
             compact(
                 {"document": document, "schema": schema, "reference_date": reference}
             )
         )
+
+    @cached_property
+    def source_tokens(self):
+        native = self.encode(self.document)
+        chars = []
+        starts = []
+        for ch in self.document:
+            starts.append((1, len(chars)))
+            chars.extend(self.encode(ch))
+        # Byte-fallback tokenizers may split a single Unicode character across
+        # tokens. The character stream supplies safe starts for those spans.
+        for j, token in enumerate(native):
+            piece = self.tokenizer.decode([token], clean_up_tokenization_spaces=False)
+            if piece and piece in self.document and "\ufffd" not in piece:
+                starts.append((0, j))
+        return (native, tuple(chars)), starts
 
     def feed(self, text):
         self.driver.append(self.encode(text))
@@ -150,7 +173,11 @@ class Router:
                         if "observed" in item
                         else None
                     )
-                    if qs and (len(qs) != 99 or sorted(qs) != qs or qs[9] >= qs[89]):
+                    if qs and (
+                        len(qs) != 99
+                        or sorted(qs) != qs
+                        or (kind != "estimate_temporal" and qs[9] >= qs[89])
+                    ):
                         raise ValueError("Expected 99 ordered, nondegenerate quantiles")
                     if not qs and obs is None:
                         raise ValueError("Missing distribution supervision")
@@ -162,12 +189,24 @@ class Router:
                 self.feed("<EST>" + compact(summary))
                 steps.append({**summary, "quantiles": values})
             result = steps if kind == "forecast" else steps[0]
+        elif "reference_unit" in spec:
+            if self.reference is None:
+                raise ValueError("Relative temporal field requires reference_date")
+            offset = (
+                reference_offset(spec, self.reference, gold)
+                if self.driver.training
+                else None
+            )
+            self.feed("<OFFSET>")
+            count = self.sequence({"type": "number"}, offset, relative=spec)
+            result = reference_value(spec, self.reference, count)
+            self.feed("=" + compact(result))
         else:
             result = self.sequence(spec, gold)
         self.feed("<END_SLOT>")
         return result
 
-    def sequence(self, spec, gold):
+    def sequence(self, spec, gold, relative=None):
         kind = spec["type"]
         lexical = kind in ("text", "string")
         family = (
@@ -185,10 +224,29 @@ class Router:
             raw = str(gold)
             if lexical:
                 targets = list(self.encode(raw)) + [self.eos]
-                if kind == "string" and not set(targets).issubset(self.active):
-                    targets = [token for char in raw for token in self.encode(char)] + [
-                        self.eos
-                    ]
+                if kind == "string":
+                    if raw not in self.document:
+                        raise ValueError(
+                            "String target must be a literal document span"
+                        )
+                    streams, starts = self.source_tokens
+                    native = streams[0]
+                    encoded = self.encode(raw)
+                    if (
+                        any(t in self.special for t in encoded)
+                        or not any(
+                            native[j : j + len(encoded)] == encoded
+                            for k, j in starts
+                            if k == 0
+                        )
+                        or self.tokenizer.decode(
+                            encoded, clean_up_tokenization_spaces=False
+                        )
+                        != raw
+                    ):
+                        targets = [t for ch in raw for t in self.encode(ch)] + [
+                            self.eos
+                        ]
                     if (
                         self.tokenizer.decode(
                             targets[:-1], clean_up_tokenization_spaces=False
@@ -196,16 +254,55 @@ class Router:
                         != raw
                     ):
                         raise ValueError(
-                            "Target cannot round-trip through grounded character tokens"
+                            "String target cannot round-trip through tokenizer"
                         )
+                if any(t in self.special for t in targets[:-1]):
+                    raise ValueError("Special token in lexical target")
             else:
-                chars = regex.findall(r"DAYS\(|MIN\(|MAX\(|ROUND\(|\S", raw)
+                chars = (
+                    regex.findall(r"[A-Z]+\(|\S", raw)
+                    if kind == "compute"
+                    else list(raw)
+                )
                 targets = [vocab.index(c) for c in chars] + [len(vocab)]
+        positions = None
         for i in range(self.max_tokens + 1):
-            if lexical:
-                choices = self.active if kind == "string" else None
+            if kind == "string":
+                if positions is None:
+                    streams, positions = self.source_tokens
+                following = {}
+                for k, j in positions:
+                    if j < len(streams[k]):
+                        candidate = streams[k][j]
+                        if candidate not in self.special:
+                            following.setdefault(candidate, []).append((k, j + 1))
+                choices = sorted(following)
+                if (
+                    self.tokenizer.decode(output, clean_up_tokenization_spaces=False)
+                    in self.document
+                ):
+                    choices.append(self.eos)
+            elif lexical:
+                choices = None
             else:
-                choices = [j for j, ch in enumerate(vocab) if allowed(kind, prefix, ch)]
+                choices = [
+                    j
+                    for j, ch in enumerate(vocab)
+                    if allowed(kind, prefix, ch, self.reference)
+                ]
+                if relative:
+                    valid = []
+                    for j in choices:
+                        candidate = prefix + vocab[j]
+                        if candidate not in ("+", "-"):
+                            try:
+                                reference_value(
+                                    relative, self.reference, int(candidate)
+                                )
+                            except OverflowError:
+                                continue
+                        valid.append(j)
+                    choices = valid
                 try:
                     scalar(spec, prefix, self.reference)
                 except (ValueError, ArithmeticError, SyntaxError, TypeError):
@@ -224,10 +321,12 @@ class Router:
                         output, clean_up_tokenization_spaces=False
                     )
                 value = scalar(spec, prefix, self.reference)
-                if kind == "compute":
+                if kind in ("compute", "float", "duration"):
                     self.feed("=" + compact(value))
                 return value
             if lexical:
+                if kind == "string":
+                    positions = following[token]
                 output.append(token)
                 self.driver.append([token])
             else:

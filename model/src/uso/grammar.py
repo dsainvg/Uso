@@ -5,7 +5,7 @@ import re
 
 import regex
 
-from .values import MATH, PATTERNS
+from .values import ALPHABETS, MATH, PATTERNS, REFERENCE_UNITS
 
 
 def arithmetic_prefix(text):
@@ -48,7 +48,18 @@ def arithmetic_prefix(text):
     return True
 
 
-def allowed(kind, prefix, char):
+def allowed(kind, prefix, char, reference=None):
+    if char not in ALPHABETS[kind]:
+        return False
+    if char in REFERENCE_UNITS and (prefix or not reference):
+        return False
+    # Reference functions return an ISO string and must be the outermost call.
+    if (
+        kind == "compute"
+        and prefix.startswith(tuple(REFERENCE_UNITS))
+        and prefix.count("(") == prefix.count(")")
+    ):
+        return False
     text = prefix + char
     if kind == "compute":
         return arithmetic_prefix(text)

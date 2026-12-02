@@ -9,13 +9,19 @@ import torch
 from test_contracts import Characters
 from transformers import GPT2Config, GPT2LMHeadModel
 from uso.engine import compile_row, losses, predict
-from uso.network import StructuredLFMModel
+from uso.network import StructuredLFMModel, bin_quantiles
 
 
 class TensorContracts(unittest.TestCase):
     def setUp(self):
         cfg = GPT2Config(
-            vocab_size=256, n_positions=512, n_layer=1, n_head=2, n_embd=16
+            bos_token_id=0,
+            eos_token_id=0,
+            vocab_size=256,
+            n_positions=512,
+            n_layer=1,
+            n_head=2,
+            n_embd=16,
         )
         self.model = StructuredLFMModel(GPT2LMHeadModel(cfg), Characters(), width=8)
         self.spec = {
@@ -57,3 +63,29 @@ class TensorContracts(unittest.TestCase):
         for name, value in self.model.heads.state_dict().items():
             with self.subTest(parameter=name):
                 torch.testing.assert_close(value, expected[name], rtol=0, atol=0)
+
+    def test_histogram_inverse_cdf_and_gradients(self):
+        levels = torch.arange(1, 100) / 100
+        logits = torch.zeros(3, 256, requires_grad=True)
+        quantiles = bin_quantiles(logits)
+        torch.testing.assert_close(quantiles[0], levels)
+        quantiles.sum().backward()
+        self.assertTrue(torch.isfinite(logits.grad).all())
+        self.assertGreater(logits.grad.abs().sum().item(), 0)
+        for index in (0, 129, 255):
+            logits = torch.full((256,), -1000.0)
+            logits[index] = 0
+            torch.testing.assert_close(bin_quantiles(logits), (index + levels) / 256)
+
+    def test_text_excludes_special_and_padding_rows(self):
+        class Tokenizer(Characters):
+            all_special_ids = (0, 7)
+
+            def __len__(self):
+                return 200
+
+        self.model.tokenizer = Tokenizer()
+        scores = self.model.scores("text", torch.zeros(1, 16))[0]
+        self.assertEqual(len(scores), 200)
+        self.assertTrue(scores[7].isneginf())
+        self.assertTrue(scores[0].isfinite())

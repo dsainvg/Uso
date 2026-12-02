@@ -8,7 +8,24 @@ from datetime import UTC, date, datetime, time, timedelta
 import regex
 
 MATH = tuple("0123456789.-+*/()%,") + ("DAYS(", "MIN(", "MAX(", "ROUND(")
-TEMP = tuple("0123456789-:TZ+PYMWDHS.")
+REFERENCE_UNITS = {
+    "DAYS(": "days",
+    "HOURS(": "hours",
+    "MINUTES(": "minutes",
+    "SECONDS(": "seconds",
+}
+MATH += ("HOURS(", "MINUTES(", "SECONDS(")
+TEMP = tuple("0123456789-:TZ+PMDHS.")
+DIGITS = "0123456789"
+ALPHABETS = {
+    "number": tuple(DIGITS + "+-"),
+    "float": tuple(DIGITS + "+-."),
+    "compute": MATH,
+    "date": tuple(DIGITS + "-"),
+    "time": tuple(DIGITS + ":.Z+-"),
+    "datetime": tuple(DIGITS + "-T:.Z+"),
+    "duration": tuple(DIGITS + "PTDHMS."),
+}
 END = "<END>"
 DATE = r"[0-9]{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12][0-9]|3[01])"
 TIME = r"(?:[01][0-9]|2[0-3]):[0-5][0-9](?::[0-5][0-9](?:\.[0-9]{1,6})?)?"
@@ -53,10 +70,17 @@ def arithmetic(expression, reference=None):
         ):
             args = [visit(arg) for arg in node.args]
             name = node.func.id
-            if name == "DAYS" and reference and len(args) == 1 and node is tree.body:
-                return (
-                    date.fromisoformat(reference) + timedelta(days=integer(args[0]))
-                ).isoformat()
+            if (
+                name + "(" in REFERENCE_UNITS
+                and reference
+                and len(args) == 1
+                and node is tree.body
+            ):
+                unit = REFERENCE_UNITS[name + "("]
+                offset = timedelta(**{unit: integer(args[0])})
+                if unit == "days" and len(reference) == 10:
+                    return (date.fromisoformat(reference) + offset).isoformat()
+                return (datetime.fromisoformat(reference) + offset).isoformat()
             if name == "ROUND" and len(args) in (1, 2):
                 value = round(args[0], integer(args[1]) if len(args) == 2 else 0)
             elif name in ("MIN", "MAX") and args:
@@ -109,6 +133,40 @@ def scalar(spec, text, reference=None):
     return text
 
 
+def reference_value(spec, reference, offset):
+    if reference is None:
+        raise ValueError("Relative temporal field requires reference_date")
+    instant = datetime.fromisoformat(reference) + timedelta(
+        **{spec["reference_unit"]: offset}
+    )
+    kind = spec["type"]
+    if kind == "date":
+        return instant.date().isoformat()
+    if kind == "time":
+        return instant.timetz().isoformat()
+    return instant.isoformat()
+
+
+def reference_offset(spec, reference, target):
+    if reference is None:
+        raise ValueError("Relative temporal field requires reference_date")
+    anchor = datetime.fromisoformat(reference)
+    kind = spec["type"]
+    if kind == "date":
+        delta = date.fromisoformat(target) - anchor.date()
+    elif kind == "time":
+        clock = time.fromisoformat(target)
+        end = datetime.combine(anchor.date(), clock)
+        delta = end - anchor
+    else:
+        delta = datetime.fromisoformat(target) - anchor
+    unit = spec["reference_unit"]
+    count, remainder = divmod(delta, timedelta(**{unit: 1}))
+    if remainder:
+        raise ValueError("Temporal target is not aligned to reference_unit")
+    return count
+
+
 def coordinate(spec, value):
     kind = spec.get("return_type") if spec["type"] == "estimate_temporal" else None
     if kind == "date":
@@ -155,9 +213,10 @@ def restore(spec, fraction):
         x = math.exp(x)
     if spec["type"] != "estimate_temporal":
         return x
-    instant = datetime.fromtimestamp(x, UTC)
     if spec["return_type"] == "date":
-        return instant.date().isoformat()
+        days = math.floor(x / 86400 + 0.5)
+        return (date(1970, 1, 1) + timedelta(days=days)).isoformat()
+    instant = datetime(1970, 1, 1, tzinfo=UTC) + timedelta(seconds=x)
     if spec["return_type"] == "time":
         return instant.time().isoformat()
     return instant.isoformat()
@@ -167,6 +226,15 @@ def validate(spec, depth=0):
     if depth > 16:
         raise ValueError("Schema nesting exceeds 16")
     kind = spec["type"]
+    if "reference_unit" in spec:
+        units = {"days"} if kind == "date" else {"hours", "minutes", "seconds"}
+        if kind == "datetime":
+            units.add("days")
+        if (
+            kind not in ("date", "datetime", "time")
+            or spec["reference_unit"] not in units
+        ):
+            raise ValueError("Invalid reference_unit for temporal field")
     if kind == "object":
         for child in spec["fields"].values():
             validate(child, depth + 1)

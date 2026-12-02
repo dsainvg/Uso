@@ -178,6 +178,9 @@ def harvest(records, name, device):
     def annotate(row):
         annotations = row.setdefault("annotations", {})
         provenance = row.setdefault("teachers", {})
+        doc = row["document"]
+        if row.get("reference_date"):
+            doc += "\nReference date: " + row["reference_date"]
         if "target" not in row:
             spec = row["schema"]
             kind = spec["type"]
@@ -193,7 +196,7 @@ def harvest(records, name, device):
                 )
             with torch.inference_mode():
                 value, meta = run(
-                    row["document"],
+                    doc,
                     spec,
                     spec.get("instructions", "Return the requested field."),
                 )
@@ -221,9 +224,6 @@ def harvest(records, name, device):
             if kind not in supported or gold is None:
                 return gold
             instruction = spec.get("instructions", "Return the field " + compact(path))
-            doc = row["document"]
-            if row.get("reference_date"):
-                doc += "\nReference date: " + row["reference_date"]
             with torch.inference_mode():
                 try:
                     value, meta = run(doc, spec, instruction)

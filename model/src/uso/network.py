@@ -14,6 +14,21 @@ BASE = "LiquidAI/LFM3-1.7B-Base"
 REVISION = "7bca5038823c0d0f14efe06439109354a10e014c"
 
 
+DIST_BINS = 256
+
+
+def bin_quantiles(logits):
+    """Invert the histogram CDF, assuming uniform density within each bin."""
+    mass = logits.float().softmax(-1)
+    cdf = mass.cumsum(-1)
+    levels = torch.arange(1, 100, device=mass.device, dtype=mass.dtype) / 100
+    levels = levels.expand(*mass.shape[:-1], 99).contiguous()
+    bins = torch.searchsorted(cdf.contiguous(), levels).clamp_max(DIST_BINS - 1)
+    left = F.pad(cdf[..., :-1], (1, 0)).gather(-1, bins)
+    offset = (levels - left) / mass.gather(-1, bins).clamp_min(1e-30)
+    return (bins + offset.clamp(0, 1)) / DIST_BINS
+
+
 class Adapter(nn.Module):
     def __init__(self, hidden, width):
         super().__init__()
@@ -32,7 +47,7 @@ class Heads(nn.Module):
         self.text = Adapter(hidden, width)
         self.math = self.mlp(hidden, width, len(MATH) + 1)
         self.temporal = self.mlp(hidden, width, len(TEMP) + 1)
-        self.dist = self.mlp(hidden, width, 100)
+        self.dist = self.mlp(hidden, width, DIST_BINS)
         self.gate = self.mlp(hidden, min(256, width), 2)
         self.query = nn.Linear(hidden, width, bias=False)
         self.key = nn.Linear(hidden, width, bias=False)
@@ -130,8 +145,7 @@ class StructuredLFMModel(nn.Module):
                 )
             )
         if family == "dist":
-            inc = F.softplus(heads.dist(h)) + 1e-5
-            u = inc.cumsum(-1)[..., :-1] / inc.sum(-1, keepdim=True)
+            u = bin_quantiles(heads.dist(h))
             return torch.sigmoid(
                 torch.logit(u.clamp(1e-7, 1 - 1e-7))
                 * heads.quantile_scale.clamp(-4, 4).exp()
@@ -141,7 +155,17 @@ class StructuredLFMModel(nn.Module):
             weight = self.backbone.get_output_embeddings().weight
             if choices is not None:
                 weight = weight.index_select(0, self.ids(choices))
-            return F.linear(getattr(heads, family)(h).to(weight.dtype), weight).float()
+            scores = F.linear(
+                getattr(heads, family)(h).to(weight.dtype), weight
+            ).float()
+            if family == "text":
+                if hasattr(self.tokenizer, "__len__"):
+                    scores = scores[..., : len(self.tokenizer)]
+                special = set(self.tokenizer.all_special_ids) - {
+                    self.tokenizer.eos_token_id
+                }
+                scores.index_fill_(-1, self.ids(sorted(special)), -torch.inf)
+            return scores
         scores = getattr(heads, family)(h)
         return (
             scores.index_select(-1, self.ids(choices))
@@ -162,4 +186,9 @@ class StructuredLFMModel(nn.Module):
         )
 
     def load_heads(self, path):
-        self.heads.load_state_dict(load_file(str(path)))
+        state = load_file(str(path))
+        if state["dist.4.bias"].numel() != DIST_BINS:
+            raise ValueError(
+                "Legacy distribution head: train a fresh 256-bin head checkpoint"
+            )
+        self.heads.load_state_dict(state)

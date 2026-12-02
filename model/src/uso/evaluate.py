@@ -4,7 +4,7 @@ import math
 from collections import Counter, defaultdict
 from itertools import pairwise, zip_longest
 
-from .values import normalize, scalar
+from .values import normalize, reference_offset, reference_value, scalar
 
 
 def evaluate(records, predictions):
@@ -70,6 +70,11 @@ def evaluate(records, predictions):
                     )
             return True
         expected = scalar(spec, str(gold), row.get("reference_date"))
+        if "reference_unit" in spec:
+            anchor = row.get("reference_date")
+            expected = reference_value(
+                spec, anchor, reference_offset(spec, anchor, expected)
+            )
         match = (
             isinstance(pred, (float, int))
             and math.isclose(pred, expected, rel_tol=1e-6)

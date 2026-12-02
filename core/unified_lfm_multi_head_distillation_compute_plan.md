@@ -32,20 +32,19 @@ Grouping your $15$ specification types into **$6$ isolated syntactic adapters + 
 
 | Head Family | Spec Types Covered | Adapter Architecture | Output Space & Syntactic Enforcement | Added Params |
 |---|---|---|---|---|
-| **1. `Head_String`** | `string` | SwiGLU Adapter ($2048 \to 2048$) + Dynamic Gather over untied Lexical Matrix | **Strict Input-Token Masking:** Dynamically slices rows $W_{\text{str}}[\text{unique}(\text{input\_ids}) \cup V_{\text{ws/end}}]$. Out-of-context words are mathematically impossible ($0\%$ hallucination). | $\approx 12.6\text{M}$ (shares base lexical rows + $12.6\text{M}$ adapter) |
-| **2. `Head_Text`** | `text` | LoRA/MLP Adapter ($2048 \to 2048$) + Base `lm_head` | Full LFM base vocabulary ($|V| \approx 65,536$) up to `<END_SLOT>` for normalized synthesis/paraphrasing. | $\approx 12.6\text{M}$ (reuses base `lm_head` + adapter) |
-| **3. `Head_Math`** | `number`, `float`, `compute` | 2-Layer ResMLP ($2048 \to 1024 \to 1024$) + Custom $22$-Token Linear Head | Custom character-level math vocabulary: `0-9`, `.`, `-`, `+`, `*`, `/`, `(`, `)`, `%`, `<END>`. Sub-masks enforce integer-only (`number`), decimal (`float`), or symbolic arithmetic (`compute`, e.g., `3 * 15`), evaluated externally via safe AST. | $\approx 6.3\text{M}$ |
-| **4. `Head_Temporal`** | `date`, `time`, `datetime`, `duration` | 2-Layer ResMLP ($2048 \to 1024 \to 1024$) + Custom $24$-Token ISO Head | Custom ISO-8601 & duration character vocabulary: `0-9`, `-`, `:`, `T`, `Z`, `+`, `P`, `Y`, `M`, `W`, `D`, `H`, `S`, `.`, `<END>` + lightweight FSM transition mask so malformed dates cannot decode. | $\approx 6.3\text{M}$ |
+| **1. `Head_String`** | `string` | SwiGLU Adapter ($2048 \to 2048$) + Dynamic Gather over untied Lexical Matrix | Dynamically gather tokens that continue a contiguous document span. End only when decoded text occurs in the document. | $\approx 12.6\text{M}$ (shares base lexical rows + $12.6\text{M}$ adapter) |
+| **2. `Head_Text`** | `text` | LoRA/MLP Adapter ($2048 \to 2048$) + Base `lm_head` | Ordinary tokenizer vocabulary plus EOS ($|V| \approx 65,536$) up to `<END_SLOT>` for normalized synthesis/paraphrasing. | $\approx 12.6\text{M}$ (reuses base `lm_head` + adapter) |
+| **3. `Head_Math`** | `number`, `float`, `compute` | Two-layer adapter with shared math projection | Integer and decimal grammars permit digits and sign, plus a decimal point for floats. Compute adds arithmetic operators, grouping, commas, functions and reference offsets. See the [token lists](../model/src/uso/values.py). | $\approx 6.3\text{M}$ |
+| **4. `Head_Temporal`** | `date`, `time`, `datetime`, `duration` | Two-layer adapter with shared temporal projection | Per-type ISO grammar over digits and the separators or units required for date, clock, timestamp or day/time duration. End requires a complete value. Relative fields with `reference_unit` decode an integer offset and apply it to the input reference. | $\approx 6.3\text{M}$ |
 | **5. `Head_Decision`** | `boolean`, `enum` | Bilinear / Cross-Option Attention Adapter ($2048 \to 1024$) + Learned Temp $\tau$ | **Zero-token single-step head:** Scores $h_N$ against pooled embeddings of declared enum options (or `[true, false]`). Outputs calibrated probability vector via $\text{Softmax}(s / \tau)$. | $\approx 8.4\text{M}$ |
-| **6. `Head_Dist`** | `estimate`, `estimate_temporal`, `forecast` | 3-Layer MLP ($2048 \to 1024 \to 1024 \to 99$) | **Zero-token quantile head:** Outputs $99$ strictly monotonic quantiles ($q_{0.01} \dots q_{0.99}$) inside `[min, max]` (linear or $\log$ scale). For `forecast(H)`, steps $H$ latent horizon tokens sequentially, invoking `Head_Dist` at each step. | $\approx 7.5\text{M}$ |
+| **6. `Head_Dist`** | `estimate`, `estimate_temporal`, `forecast` | MLP with 256 output logits | Softmax over equal-width normalized bins. Invert the cumulative probabilities to return 99 percentiles. Forecasts use one readout per horizon step. | $\approx 7.5\text{M}$ |
 | **7. `Head_Gate`** | Global (`p_null`, `conf`) | Linear Gate ($2048 \to 256 \to 2$) | Runs at every `<SLOT_START>` before decoding to emit calibrated $p_{\text{null}}$ (triggers `null` or `[]` early exit) and epistemic confidence. | $\approx 0.5\text{M}$ |
 
 * **Total Student Footprint:** $1.70\text{B}$ (LFM3 base) $+ 54.2\text{M}$ (all specialized adapters & heads) $\approx \mathbf{1.75\text{B}}$ **parameters** ($\approx 3.5\text{ GB}$ in BF16, $\approx 1.1\text{ GB}$ in 4-bit GGUF/AWQ).
 
 ### 2.3 Key Mathematical Stabilization Tricks
-1. **Preventing Quantile Crossing in `Head_Dist`:** Never regress $99$ unconstrained floats directly (which causes $p_{10} > p_{50}$ inversions). Instead, predict $z_1 \dots z_{99}$, convert via normalized positive increments:
-   $$u_k = \frac{\sum_{j=1}^{k} \text{Softplus}(z_j)}{\sum_{j=1}^{99} \text{Softplus}(z_j) + \epsilon} \in (0, 1)$$
-   and map onto declared bounds `[min, max]`:
+1. **Bounded quantiles.** Predict 256 bin probabilities with softmax and accumulate them in normalized coordinate order. For each percentile, find the first bin whose cumulative mass reaches that level and interpolate within the bin assuming uniform density.
+   Map each normalized percentile onto the declared bounds.
    * Linear scale: $\hat{q}_k = \text{min} + u_k (\text{max} - \text{min})$
    * Log scale: $\hat{q}_k = \exp\left(\ln(\text{min}) + u_k (\ln(\text{max}) - \ln(\text{min}))\right)$
    * `estimate_temporal`: Represent `[min, max]` internally as normalized epoch seconds (for `date`/`datetime`) or seconds-since-midnight (for `time`), predict $u_k$ identically, and format quantiles back to ISO strings post-head.
@@ -84,9 +83,7 @@ In any training batch of $B$ documents, active `<SLOT>` positions belong to *dif
 2. Use precomputed integer index tensors (`idx_str`, `idx_math`, `idx_temp`, `idx_dec`, `idx_dist`) to `torch.index_select` hidden states into $6$ dense sub-batches, run each specialized head in parallel, and sum normalized losses. This keeps GPU utilization above $50\%$ MFU.
 
 ### 4.2 Head-Specific Loss Functions
-* **`Head_String` (Input-Masked Cross-Entropy):** Apply the exact prompt-token mask *before* $\text{LogSoftmax}$ during training:
-  $$\mathcal{L}_{\text{str}} = -\sum_{t} \log \frac{\exp(z_{y_t})}{\sum_{v \in \text{unique}(\text{input\_ids})} \exp(z_v)}$$
-  Training with the mask active prevents the adapter from wasting gradient norm suppressing $65,000$ impossible tokens.
+* **`Head_String`** uses cross-entropy over the same prefix-dependent source continuations allowed at inference.
 * **`Head_Math`, `Head_Temporal`, `Head_Text`:** Standard Cross-Entropy over each head's active sub-vocabulary $V_k$.
 * **`Head_Decision` (`d1` Soft-Target Distillation):** Combine KL-divergence against `d1-2B`'s probability distribution $p^{\text{teacher}}$ with Brier calibration loss:
   $$\mathcal{L}_{\text{dec}} = D_{\text{KL}}\left(p^{\text{teacher}} \,\|\, \hat{p}\right) + 0.25 \sum_{c} \left(\hat{p}_c - p^{\text{teacher}}_c\right)^2$$
@@ -167,10 +164,10 @@ Assuming average prompt $= 1,500$ tokens and output $= 250$ tokens per teacher c
 
 ### Week 1: Custom Head Wrapper & Inference Engine Prototype
 1. Subclass `LFM3ForCausalLM` in PyTorch into `StructuredLFMModel` holding `LFM3-1.7B-Base` + the $6$ typed adapter heads + `Head_Gate`.
-2. Build the static `head_to_base_ids` lookup tables for `Head_Math` ($22$ tokens) and `Head_Temporal` ($24$ tokens), plus the dynamic prompt-gather kernel for `Head_String`.
+2. Build bridge tables from the declared math and temporal vocabularies and gather source continuations for `Head_String`.
 3. Write the deterministic post-execution runtime:
    * Sandboxed Python AST math evaluator for `compute` (supporting `+`, `-`, `*`, `/`, `%`, unit scaling, and `reference_date` day arithmetic).
-   * Monotonic `Softplus` quantile decoder for `Head_Dist`.
+   * Inverse-CDF decoder for the 256-bin distribution head.
    * Causal `<SLOT>` KV-cache serializer for `object` and `list<T>`.
 4. **Milestone Check:** Verify forward/backward pass + multi-field `object` KV-cache feedback loop runs end-to-end on dummy weights with zero shape or tokenizer mismatches.
 
@@ -203,7 +200,7 @@ Assuming average prompt $= 1,500$ tokens and output $= 250$ tokens per teacher c
 
 | Risk | Why It Happens | Concrete Mitigation |
 |---|---|---|
-| **1. `compute` Expression Drift on Multi-Step Unit/Date Math** | Model writes `3 * 15` cleanly for simple totals, but struggles when converting `"2.5 dozen at $4 each"` or `"net 30 from 2026-11-10"`. | Allow $4$ built-in deterministic macro-tokens in `Head_Math`'s $22$–$26$ token vocab (e.g., `DAYS(`, `MIN(`, `MAX(`, `ROUND(`) mapped to base LFM text tokens when fed back into Layer $0$. |
+| **1. `compute` Expression Drift on Multi-Step Unit/Date Math** | Model writes `3 * 15` cleanly for simple totals, but struggles when converting `"2.5 dozen at $4 each"` or `"net 30 from 2026-11-10"`. | Use arithmetic and explicit reference-offset functions from the math vocabulary. |
 | **2. Multi-Task Gradient Dominance** | Generative `Head_Text` produces $30$ tokens per field while `Head_Decision` produces $1$ logit vector, causing generative gradients to drown out decision calibration. | Normalize every head's loss *per field slot* (not per token), and normalize gradient norms via an exponential moving average of each head's loss scale before summing. |
 | **3. Exposure Bias in `object` & `list<T>` Chains** | During teacher forcing, Field 2 always sees perfect Field 1 values; at inference, a slightly off `estimate` or `compute` in Field 1 could confuse Field 2. | In Phase 3 ($0.4\text{B}$ tokens), inject $15\%$ noisy/student-sampled Field 1 summaries into the causal KV cache so downstream fields learn robustness. |
-| **4. Subword Boundary Edge Case in `Head_String`** | Input contains token `" $1,200"` (with leading space), and the user wants `"1,200"` without `"$"`. | Construct `Head_String`'s dynamic active mask as `unique(input_token_ids) U char_subtokens_of(input_text)`. Every character/sub-piece literally present inside input words becomes selectable without allowing any external words. |
+| **4. Subword Boundary Edge Case in `Head_String`** | Input contains token `" $1,200"` (with leading space), and the user wants `"1,200"` without `"$"`. | Track consecutive source positions in both document-token and character-token streams. |

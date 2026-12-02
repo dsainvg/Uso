@@ -42,7 +42,7 @@ def synthetic(count, split, seed):
         if not missing:
             doc += f" Line item: {name}, quantity {qty}, at {price} dollars each."
         fields = {
-            "due": {"type": "date"},
+            "due": {"type": "date", "reference_unit": "days"},
             "terms": {"type": "duration", "unit": "days"},
             "items": {
                 "type": "list",
