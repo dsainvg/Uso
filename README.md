@@ -72,43 +72,6 @@ uso export runs/int4 --checkpoint runs/merged --four-bit
 
 Export merges LoRA into a floating-point backbone first. The optional second pass writes a Transformers bitsandbytes INT4 bundle alongside the specialized heads. Use the same Python router to load it. The repository license covers original USO software and documentation. Model weights and external corpora retain upstream terms.
 
+## Parallel extraction pilot
 
-## Compact extract-and-decide prototype
-
-The compact model scores candidate values in one pass through a frozen `LiquidAI/LFM2-350M` backbone (revision `f37d3f5c8c5484bc01dad379a595cf4c68c4e70e`). Each scalar step accepts up to 512 prompt tokens. An object visits its scalar fields in schema order. A list of objects visits evidence rows in document order. String candidates are literal spans of up to eight words or punctuation marks. Integer, decimal and ISO date candidates come from the document. Boolean and enum candidates are the declared labels. Each field also has a learned null score. The checkpoint stores the small trainable heads and the pinned backbone reference.
-
-```sh
-python -m uso.compact prepare train.jsonl --split train --count 3072
-python -m uso.compact prepare test.jsonl --split test --count 240
-python -m uso.compact train train.jsonl compact-checkpoint --epochs 4
-python -m uso.compact predict test.jsonl compact-checkpoint predictions.jsonl
-uso evaluate test.jsonl predictions.jsonl
-```
-
-Training accepts schema-shaped scalar targets in the existing JSONL request format. For classification, the probability vector is conditional on a value being present and `p_null` is reported separately.
-
-For a validation-monitored run, pass a separate validation partition. The trainer logs mean negative log-likelihood, exact-match accuracy and per-type validation accuracy to `checkpoint/history.jsonl`. It retains the weights from the epoch with the lowest validation loss. Patience counts consecutive epochs without a validation loss improvement of 0.001. Caching frozen token features in host RAM avoids repeated backbone passes.
-
-```sh
-python -m uso.compact prepare validation.jsonl --split validation --count 1200
-python -m uso.compact train train.jsonl checkpoint --validation validation.jsonl --cache-features --epochs 250 --patience 6 --max-hours 4
-```
-
-Compact training and prediction accept `--batch-size` (default 16). During prediction the model scores one ready field per active document per forward pass. Each field sees its current row, the resolved fields of that row, and the previous completed row. Source candidates come from the current evidence only. Training uses the same prompts with gold answers for earlier fields. Validation during training measures teacher-forced field accuracy. Whole-document evaluation uses predicted feedback.
-
-For list extraction, supply ordered, nonoverlapping `row_spans` as half-open character offsets when the source includes headers, footers or multiline items. Without offsets, each nonblank line is treated as one item. Repeated items keep their positions. For example:
-
-```json
-{"document":"Pens 2\nPens 9","schema":{"type":"list","items":{"type":"object","fields":{"product":{"type":"string","instructions":"Return the product name."},"quantity":{"type":"number","instructions":"Return the quantity."}}}}}
-```
-
-
-### Multi-domain head training
-
-`python -m uso.compact_mixture RAW CORPUS` prepares mixed training, validation and test JSONL files. The raw directory contains CLINC150 `clinc.json`, SQuAD v1.1 `squad-train.json` and `squad-dev.json`, plus BoolQ `boolq-train.jsonl` and `boolq-validation.jsonl`. The generator adds eight operational domains, including ordered records with repeated scalar steps. The manifest counts supervised fields. SQuAD examples must have a short passage and a representable annotated answer.
-
-```sh
-python -m uso.compact_distill CORPUS teacher.jsonl INITIAL_CHECKPOINT NEW_CHECKPOINT --batch-size 256 --hours 5
-```
-
-Each line of `teacher.jsonl` is a JSON pair containing a CLINC150 training source ID and teacher probabilities in the adapter's declared option order. The trainer uses 85% gold-label loss and 15% teacher cross-entropy for annotated examples. Multiple source mentions of one option contribute to that option's probability. Other examples use their verified or generated labels. The trainer cycles through the six types, samples across sources, and accumulates gradients if a physical batch exceeds available VRAM. It records validation loss and accuracy by type and source in `history.jsonl`, retains the lowest-validation-loss heads and evaluates that checkpoint on the test split after the timed run.
+The active experiment predicts up to 16 answer tokens from one prefill. See the [research plan](PLAN.md), [pilot results](PILOT.md), and [handoff](HANDOFF.md).

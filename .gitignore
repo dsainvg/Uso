@@ -1,4 +1,5 @@
 /LOCAL_DECISIONS.md
+/.archive/
 .env
 .env.*
 !.env.example

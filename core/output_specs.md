@@ -64,7 +64,4 @@ The math head uses digits and an optional leading sign for `number`. The `float`
 
 Numeric and temporal grammars enable the end token only for a complete, parseable value. A field with `reference_unit` uses the integer offset alphabet.
 
-
-## Compact extract-and-decide variant
-
-The compact prototype accepts a scalar, an ordered object of scalars, or a list of such objects. List evidence comes from caller-supplied row spans or one nonblank line per item. Independent documents share a batch. Within each document the next field sees earlier answers for the current row and the previous completed row. Supported types are `string`, `number`, `float`, `date`, `boolean`, and `enum`. Extraction scores candidate spans from the document, and decisions score the declared labels with optional document evidence. A learned null candidate handles missing fields. Strings span up to eight consecutive words or punctuation marks. Dates use literal ISO calendar dates. The input limit is 512 tokenizer tokens including the question and options. See the [compact workflow](../README.md#compact-extract-and-decide-prototype).
+For the active one-prefill experiment, see the [research plan](../PLAN.md) and [pilot results](../PILOT.md).
